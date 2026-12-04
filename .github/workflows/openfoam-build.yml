@@ -1,0 +1,48 @@
+name: OpenFOAM patched binary
+on:
+  push:
+    branches: [fix/openfoam-uppercase-v0.64.12]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CGO_ENABLED: "1"
+      CGO_CFLAGS: "-O2 -g -fno-strict-aliasing"
+      CGO_CXXFLAGS: "-O2 -g -fno-strict-aliasing"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential libtree-sitter-dev
+      - name: Regression test
+        run: go test ./internal/parser/languages/ -run '^TestCppExtractor_OpenFOAMExtensions$' -count=1
+      - name: Build
+        run: go build -trimpath -ldflags "-s -w -X main.version=v0.64.12 -X main.commit=$(git rev-parse --short HEAD)" -o gortex ./cmd/gortex/
+      - name: Verify intake
+        run: |
+          set -eu
+          ./gortex version
+          tmp=$(mktemp -d)
+          for ext in C H cpp hpp c h; do
+            echo 'int example() { return 42; }' > "$tmp/test_$ext.$ext"
+          done
+          echo 'def example(): return 42' > "$tmp/control.py"
+          ./gortex init "$tmp" --dry-run-intake --yes --no-hooks --no-skills --no-progress --json > intake.json
+          cat intake.json
+          jq -e '.files_seen == 7 and .files_admitted == 7 and .files_skipped == 0' intake.json
+          sha256sum gortex > gortex.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gortex-openfoam-linux-amd64
+          path: |
+            gortex
+            gortex.sha256
+            intake.json
+          retention-days: 7
