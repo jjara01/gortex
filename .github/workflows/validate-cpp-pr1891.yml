@@ -1,0 +1,50 @@
+name: Validate OpenFOAM PR 1891
+on:
+  push:
+    branches:
+      - ci/validate-cpp-uppercase-pr1891
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    if: github.repository == 'jjara01/gortex'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CGO_ENABLED: "1"
+      CGO_CFLAGS: "-O2 -g -fno-strict-aliasing"
+      CGO_CXXFLAGS: "-O2 -g -fno-strict-aliasing"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a3fad1561875b86f2a571c30fd402631d0325506
+          persist-credentials: false
+      - name: Verify exact PR revision
+        run: |
+          test "$(git rev-parse HEAD)" = a3fad1561875b86f2a571c30fd402631d0325506
+          git log -2 --oneline
+          test -z "$(gofmt -l internal/parser/languages/cpp.go internal/parser/languages/cpp_uppercase_test.go)"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential libtree-sitter-dev
+      - name: Run uppercase regression
+        run: go test ./internal/parser/languages/ -run '^TestCppExtractor_UppercaseExtensions$' -count=1 -v
+      - name: Run complete parser suite
+        run: go test ./internal/parser/... -count=1
+      - name: Build CLI
+        run: go build -trimpath -o gortex ./cmd/gortex/
+      - name: Verify corpus intake
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          for ext in C H cpp hpp c h; do
+            echo 'int example() { return 42; }' > "$tmp/test_$ext.$ext"
+          done
+          echo 'def example(): return 42' > "$tmp/control.py"
+          ./gortex init "$tmp" --dry-run-intake --yes --no-hooks --no-skills --no-progress --json > intake.json
+          cat intake.json
+          jq -e '.files_seen == 7 and .files_admitted == 7 and .files_skipped == 0' intake.json
