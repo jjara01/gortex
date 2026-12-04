@@ -18,17 +18,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: a3fad1561875b86f2a571c30fd402631d0325506
+          ref: 84c119029128395e34357918320bc8a6edf36979
           persist-credentials: false
-      - name: Verify exact PR revision
-        run: |
-          test "$(git rev-parse HEAD)" = a3fad1561875b86f2a571c30fd402631d0325506
-          git log -2 --oneline
-          test -z "$(gofmt -l internal/parser/languages/cpp.go internal/parser/languages/cpp_uppercase_test.go)"
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: false
+      - name: Verify exact PR revision
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 84c119029128395e34357918320bc8a6edf36979
+          git log -1 --oneline
+          go version
+          unformatted=$(gofmt -l internal/parser/languages/cpp.go internal/parser/languages/cpp_uppercase_test.go)
+          if [ -n "$unformatted" ]; then
+            printf '%s\n' "$unformatted"
+            gofmt -d internal/parser/languages/cpp.go internal/parser/languages/cpp_uppercase_test.go
+            exit 1
+          fi
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential libtree-sitter-dev
       - name: Run uppercase regression
