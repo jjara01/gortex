@@ -1,0 +1,184 @@
+name: Maintain OpenFOAM-compatible Gortex
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: openfoam-upstream-release
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.repository == 'jjara01/gortex'
+    runs-on: ubuntu-24.04
+    outputs:
+      upstream: ${{ steps.version.outputs.upstream }}
+      release: ${{ steps.version.outputs.release }}
+      build: ${{ steps.version.outputs.build }}
+    steps:
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/zzet/gortex/releases/latest --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          release="openfoam-$tag"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false) | .tag_name' > releases.txt
+          echo "upstream=$tag" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          if grep -Fxq "$release" releases.txt; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Already published: $release"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  sync-main:
+    if: github.repository == 'jjara01/gortex'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Sync main without force
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CGO_ENABLED: "1"
+      CGO_CFLAGS: "-O2 -g -fno-strict-aliasing"
+      CGO_CXXFLAGS: "-O2 -g -fno-strict-aliasing"
+      UPSTREAM_TAG: ${{ needs.discover.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: zzet/gortex
+          ref: ${{ needs.discover.outputs.upstream }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential libtree-sitter-dev
+      - name: Apply compatibility patch only if needed
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re
+          path = pathlib.Path("internal/parser/languages/cpp.go")
+          src = path.read_text()
+          pattern = r'(func\s+\(\w+\s+\*CppExtractor\)\s+Extensions\(\)\s+\[\]string\s*\{\s*return\s+\[\]string\s*\{)([^}]*)(\})'
+          matches = list(re.finditer(pattern, src))
+          if len(matches) != 1:
+              raise SystemExit("Extractor changed; manual review required")
+          m = matches[0]
+          vals = re.findall(r'"([^"]+)"', m[2])
+          if ".cpp" not in vals or ".hpp" not in vals:
+              raise SystemExit("Unexpected C++ registry; manual review required")
+          missing = [x for x in (".C", ".H") if x not in vals]
+          if missing:
+              # Reconstruct only the recognized literal list; fail closed on nonliteral entries.
+              if re.sub(r'"[^"]+"|[\s,]', "", m[2]):
+                  raise SystemExit("Nonliteral extensions; manual review required")
+              replacement = ", ".join('"' + x + '"' for x in vals + missing)
+              path.write_text(src[:m.start(2)] + replacement + src[m.end(2):])
+              print("Patched:", missing)
+          else:
+              print("Upstream already registers both extensions")
+          pathlib.Path("patch-status.txt").write_text("patched\n" if missing else "upstream-native\n")
+          PY
+          git diff -- internal/parser/languages/cpp.go
+          testfile=internal/parser/languages/zz_fork_uppercase_test.go
+          test ! -e "$testfile"
+          cat > "$testfile" <<'GO'
+          package languages
+
+          import (
+            "testing"
+            "github.com/stretchr/testify/require"
+            "github.com/zzet/gortex/internal/parser"
+            "github.com/zzet/gortex/internal/graph"
+          )
+
+          func TestForkUppercaseExtensions(t *testing.T) {
+            reg := parser.NewRegistry()
+            RegisterAll(reg)
+            for _, tc := range []struct { path, want string }{
+              {"test.C", "cpp"}, {"test.H", "cpp"}, {"test.cpp", "cpp"},
+              {"test.hpp", "cpp"}, {"test.c", "c"}, {"test.h", "c"},
+            } {
+              lang, ok := reg.DetectLanguage(tc.path)
+              require.True(t, ok, tc.path)
+              require.Equal(t, tc.want, lang, tc.path)
+            }
+            e := NewCppExtractor()
+            for _, path := range []string{"test.C", "test.H"} {
+              result, err := e.Extract(path, []byte("int example() { return 42; }"))
+              require.NoError(t, err)
+              require.NotEmpty(t, nodesOfKind(result.Nodes, graph.KindFunction))
+            }
+          }
+          GO
+          gofmt -w "$testfile"
+      - name: Regression tests
+        run: go test ./internal/parser/languages/ -run '^(TestForkUppercaseExtensions|TestCppExtractor_.*)$' -count=1
+      - name: Build Linux amd64
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse --short HEAD)
+          date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          go build -trimpath -ldflags "-s -w -X main.version=$UPSTREAM_TAG -X main.commit=$commit-openfoam -X main.date=$date" -o gortex ./cmd/gortex/
+      - name: Verify corpus intake
+        run: |
+          set -euo pipefail
+          ./gortex version
+          tmp=$(mktemp -d)
+          for ext in C H cpp hpp c h; do
+            echo 'int example() { return 42; }' > "$tmp/test_$ext.$ext"
+          done
+          echo 'def example(): return 42' > "$tmp/control.py"
+          ./gortex init "$tmp" --dry-run-intake --yes --no-hooks --no-skills --no-progress --json > intake.json
+          cat intake.json
+          jq -e '.files_seen == 7 and .files_admitted == 7 and .files_skipped == 0' intake.json
+          sha256sum gortex > gortex.sha256
+          jq -n --arg upstream "$UPSTREAM_TAG" --arg commit "$(git rev-parse HEAD)" --arg patch "$(cat patch-status.txt)" '{upstream:$upstream,commit:$commit,compatibility:$patch}' > build-info.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gortex-openfoam-linux-amd64
+          path: |
+            gortex
+            gortex.sha256
+            intake.json
+            build-info.json
+          retention-days: 7
+
+  publish:
+    needs: [discover, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: gortex-openfoam-linux-amd64
+      - name: Publish validated release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.discover.outputs.release }}
+          UPSTREAM_TAG: ${{ needs.discover.outputs.upstream }}
+          TARGET: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          sha256sum -c gortex.sha256
+          gh release create "$RELEASE_TAG" gortex gortex.sha256 intake.json build-info.json --repo "$GITHUB_REPOSITORY" --target "$TARGET" --title "Gortex $UPSTREAM_TAG — OpenFOAM Linux amd64" --notes "Automated build from upstream $UPSTREAM_TAG. C++ regression tests and corpus intake passed. See build-info.json for source revision and patch status." --latest=false
